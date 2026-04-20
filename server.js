@@ -1,22 +1,42 @@
 const https = require('https');
 const http = require('http');
+const zlib = require('zlib');
 
 const PORT = process.env.PORT || 3000;
 
 function fetchUrl(url) {
   return new Promise((resolve, reject) => {
-    const mod = url.startsWith('https') ? https : http;
-    const req = mod.get(url, {
+    const options = {
       headers: {
-        'User-Agent': 'PulseFinance/4.0 (personal dashboard)',
-        'Accept': 'application/json'
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Accept': 'application/json, text/plain, */*',
+        'Accept-Language': 'en-US,en;q=0.9',
+        'Accept-Encoding': 'gzip, deflate, br',
+        'Cache-Control': 'no-cache',
+        'Pragma': 'no-cache'
       },
-      timeout: 10000
-    }, (res) => {
-      let data = '';
-      res.on('data', chunk => data += chunk);
-      res.on('end', () => resolve({ status: res.statusCode, body: data }));
+      timeout: 15000
+    };
+
+    const mod = url.startsWith('https') ? https : http;
+    const req = mod.get(url, options, (res) => {
+      const chunks = [];
+      const encoding = res.headers['content-encoding'];
+
+      let stream = res;
+      if (encoding === 'gzip') {
+        stream = res.pipe(zlib.createGunzip());
+      } else if (encoding === 'br') {
+        stream = res.pipe(zlib.createBrotliDecompress());
+      } else if (encoding === 'deflate') {
+        stream = res.pipe(zlib.createInflate());
+      }
+
+      stream.on('data', chunk => chunks.push(chunk));
+      stream.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }));
+      stream.on('error', reject);
     });
+
     req.on('error', reject);
     req.on('timeout', () => { req.destroy(); reject(new Error('Request timed out')); });
   });
@@ -49,7 +69,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    const allowed = ['hot','new','rising','top'];
+    const allowed = ['hot', 'new', 'rising', 'top'];
     if (!allowed.includes(feed)) {
       res.writeHead(400);
       res.end(JSON.stringify({ error: 'Invalid feed type' }));
@@ -57,12 +77,18 @@ const server = http.createServer(async (req, res) => {
     }
 
     try {
-      const redditUrl = `https://www.reddit.com/r/${encodeURIComponent(sub)}/${feed}.json?limit=${limit}&t=day`;
+      const redditUrl = `https://www.reddit.com/r/${encodeURIComponent(sub)}/${feed}.json?limit=${limit}&t=day&raw_json=1`;
       const result = await fetchUrl(redditUrl);
+
+      if (result.status === 403) {
+        res.writeHead(403);
+        res.end(JSON.stringify({ error: 'Reddit blocked the request (403). Try again in a moment.' }));
+        return;
+      }
 
       if (result.status !== 200) {
         res.writeHead(result.status);
-        res.end(JSON.stringify({ error: `Reddit returned ${result.status}` }));
+        res.end(JSON.stringify({ error: `Reddit returned status ${result.status}` }));
         return;
       }
 
